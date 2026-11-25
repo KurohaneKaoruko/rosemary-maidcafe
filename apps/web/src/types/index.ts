@@ -45,6 +45,7 @@ export interface Maid {
   skillPoints: number;
   skills: MaidSkills;
   hireDate: number;
+  lastTrainingDay?: number;
 }
 
 // ==================== 顾客相关类型 ====================
@@ -268,6 +269,24 @@ export interface GameStatistics {
   maidsHired: number;
 }
 
+export interface MaidServiceReport {
+  name: string;
+  servedCount: number;
+  satisfactionTotal: number;
+  tipsEarned: number;
+  experienceEarned: number;
+}
+
+export interface ServiceReport {
+  day: number;
+  servedCount: number;
+  lostCount: number;
+  satisfactionTotal: number;
+  tipsEarned: number;
+  experienceEarned: number;
+  byMaid: Record<string, MaidServiceReport>;
+}
+
 // ==================== 通知相关类型 ====================
 
 export type NotificationType = 'info' | 'success' | 'warning' | 'error' | 'achievement';
@@ -476,6 +495,7 @@ export interface GameState {
   // 成就
   achievements: Achievement[];
   statistics: GameStatistics;
+  serviceReport: ServiceReport;
 
   // 任务
   tasks: Task[];
@@ -523,6 +543,7 @@ export type GameAction =
   | { type: 'TOGGLE_SHIFT_CROSS_ROLE'; shift: ShiftType }
   | { type: 'UPDATE_AUTO_REST_CONFIG'; config: Partial<StaffingAutoRestConfig> }
   | { type: 'ALLOCATE_MAID_SKILL_POINT'; maidId: string; skill: MaidSkillKey }
+  | { type: 'TRAIN_MAID_SKILL'; maidId: string; skill: MaidSkillKey }
   
   // 顾客管理
   | { type: 'SPAWN_CUSTOMER'; customer: Customer }
@@ -579,7 +600,7 @@ export type GameAction =
   | { type: 'ADD_NOTIFICATION'; notification: Notification }
   | { type: 'REMOVE_NOTIFICATION'; notificationId: string }
   | { type: 'CLOSE_DAILY_SUMMARY' }
-  | { type: 'APPLY_NATIVE_STAFFING_PATCH'; patch: NativeStaffingPatch }
+  | { type: 'APPLY_NATIVE_STAFFING_PATCH'; patch: NativeStaffingPatch; sourceState?: GameState }
   
   // 存储
   | { type: 'LOAD_GAME'; state: GameState }

@@ -1,4 +1,4 @@
-import { Maid, Finance, GameStatistics, Facility } from '@/types';
+import { Maid, Finance, GameStatistics, Facility, ServiceReport } from '@/types';
 import { Modal } from '@/components/ui/Modal';
 import { Button } from '@/components/ui/Button';
 import { formatGold } from '@/utils/formatters';
@@ -14,6 +14,7 @@ interface DailySummaryModalProps {
   facility: Facility;
   customersServedToday: number;
   statistics: GameStatistics;
+  serviceReport: ServiceReport;
 }
 
 export function DailySummaryModal({
@@ -25,11 +26,25 @@ export function DailySummaryModal({
   maids,
   facility,
   statistics,
+  serviceReport,
 }: DailySummaryModalProps) {
   const dailyOperatingCost = calculateDailyOperatingCost(maids, facility);
   const totalExpenses = finance.dailyExpenses + dailyOperatingCost;
   const profit = finance.dailyRevenue - totalExpenses;
   const isProfitable = profit >= 0;
+  const staffReports = Object.entries(serviceReport.byMaid)
+    .map(([maidId, report]) => ({ maidId, ...report }))
+    .sort((a, b) => b.tipsEarned - a.tipsEarned || b.satisfactionTotal - a.satisfactionTotal);
+  const averageSatisfaction = serviceReport.servedCount > 0
+    ? Math.round(serviceReport.satisfactionTotal / serviceReport.servedCount)
+    : null;
+  const nextDayAdvice = serviceReport.servedCount === 0
+    ? '明日建议：先雇佣并安排女仆接待，保留工资与租金预算。'
+    : serviceReport.lostCount > 0
+      ? '明日建议：有顾客因等待离开，检查休息与排班，优先培养服务或应变能力。'
+      : (averageSatisfaction ?? 0) < 80
+        ? '明日建议：培养待客之道，并保持女仆心情与体力，争取更多好评与小费。'
+        : '明日建议：接待质量良好，可培养服务技巧承接更多客流；研修前留足日常开支。';
 
   const handleStartNewDay = () => {
     onStartNewDay();
@@ -99,6 +114,41 @@ export function DailySummaryModal({
           </div>
         </div>
       </div>
+
+      <section className="mb-4 border-t border-gray-100 pt-3" aria-labelledby="daily-service-report-heading">
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+          <h3 id="daily-service-report-heading" className="font-semibold text-gray-800">今日接待复盘</h3>
+          <span className="text-xs text-gray-500">
+            服务 {serviceReport.servedCount} · 流失 {serviceReport.lostCount}
+            {averageSatisfaction === null ? '' : ` · 平均满意度 ${averageSatisfaction}`}
+          </span>
+        </div>
+        <div className="mb-2 grid grid-cols-2 gap-2 text-sm">
+          <div className="rounded-lg bg-amber-50 px-3 py-2 text-amber-800">小费收入 <strong>{formatGold(serviceReport.tipsEarned)}</strong></div>
+          <div className="rounded-lg bg-blue-50 px-3 py-2 text-blue-800">接待经验 <strong>{serviceReport.experienceEarned} XP</strong></div>
+        </div>
+        {staffReports.length > 0 ? (
+          <ul className="divide-y divide-gray-100" aria-label="女仆接待表现">
+            {staffReports.map((report) => {
+              const maid = maids.find((item) => item.id === report.maidId);
+              const maidAverage = report.servedCount > 0
+                ? Math.round(report.satisfactionTotal / report.servedCount)
+                : 0;
+              return (
+                <li key={report.maidId} className="flex items-center justify-between gap-3 py-2 text-sm">
+                  <span className="min-w-0 truncate font-medium text-gray-700">{maid?.name ?? report.name}</span>
+                  <span className="shrink-0 text-right text-xs text-gray-500">
+                    {report.servedCount} 单 · 满意 {maidAverage} · 小费 {formatGold(report.tipsEarned)}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        ) : (
+          <p className="py-2 text-sm text-gray-500">今天还没有完成接待。安排一位女仆上岗，明天查看服务表现与培养成果。</p>
+        )}
+        <p className="mt-2 rounded-lg bg-pink-50 px-3 py-2 text-xs leading-5 text-pink-700">{nextDayAdvice}</p>
+      </section>
 
       <div className="flex justify-center pt-4 sm:pt-3 border-t border-gray-100">
         <Button variant="primary" size="lg" onClick={handleStartNewDay} className="w-full sm:w-auto touch-target">

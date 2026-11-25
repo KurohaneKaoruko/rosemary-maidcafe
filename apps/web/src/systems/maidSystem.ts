@@ -51,11 +51,14 @@ export function normalizeMaidState(maid: Maid): Maid {
     fatigue: Number.isFinite(maid.fatigue) ? clamp(maid.fatigue, 0, 100) : 0,
     consecutiveWorkDays: Number.isFinite(maid.consecutiveWorkDays) ? Math.max(0, maid.consecutiveWorkDays) : 0,
     preferredShift,
-    skillPoints: Number.isFinite(maid.skillPoints) ? Math.max(0, maid.skillPoints) : 0,
+    skillPoints: Number.isFinite(maid.skillPoints) ? Math.max(0, Math.floor(maid.skillPoints)) : 0,
+    lastTrainingDay: Number.isFinite(maid.lastTrainingDay)
+      ? Math.max(0, Math.floor(maid.lastTrainingDay as number))
+      : 0,
     skills: {
-      service: Number.isFinite(maid.skills?.service) ? clamp(maid.skills.service, 0, 10) : 0,
-      guestCare: Number.isFinite(maid.skills?.guestCare) ? clamp(maid.skills.guestCare, 0, 10) : 0,
-      emergency: Number.isFinite(maid.skills?.emergency) ? clamp(maid.skills.emergency, 0, 10) : 0,
+      service: Number.isFinite(maid.skills?.service) ? Math.floor(clamp(maid.skills.service, 0, 10)) : 0,
+      guestCare: Number.isFinite(maid.skills?.guestCare) ? Math.floor(clamp(maid.skills.guestCare, 0, 10)) : 0,
+      emergency: Number.isFinite(maid.skills?.emergency) ? Math.floor(clamp(maid.skills.emergency, 0, 10)) : 0,
     },
   };
 }

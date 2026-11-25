@@ -328,6 +328,22 @@ export function CafeView() {
 
   return (
     <div className={`flex flex-col gap-4 p-4 min-h-full ${isLandscape ? 'p-2 gap-2' : ''}`}>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-pink-100 pb-2 text-sm">
+        <div className="text-gray-600">
+          今日接待 {state.serviceReport.servedCount} 单
+          <span className="mx-2 text-pink-200">|</span>
+          小费 {state.serviceReport.tipsEarned} 金币
+          <span className="mx-2 text-pink-200">|</span>
+          经验 +{state.serviceReport.experienceEarned}
+        </div>
+        <button
+          type="button"
+          className="rounded-lg px-2 py-1 text-pink-600 hover:bg-pink-50 focus-visible:outline-2 focus-visible:outline-pink-400"
+          onClick={() => dispatch({ type: 'SET_ACTIVE_PANEL', panel: 'maids' })}
+        >
+          女仆专长培养 →
+        </button>
+      </div>
       {/* Status Banner */}
       {!isBusinessHours && (
         <div className={`bg-gray-50 rounded-xl p-3 text-center ${isLandscape ? 'p-2 text-sm' : ''}`}>

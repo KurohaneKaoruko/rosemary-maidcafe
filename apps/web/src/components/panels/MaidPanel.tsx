@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Maid, MaidRole, MaidPersonality } from '@/types';
+import { Maid, MaidRole, MaidPersonality, MaidSkillKey } from '@/types';
 import { useGame } from '@/components/game/GameProvider';
 import { Card, CardHeader, CardBody } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
@@ -9,6 +9,15 @@ import { BottomDrawer } from '@/components/ui/BottomDrawer';
 import { generateRandomMaid, getMaxMaids, getExperienceForLevel } from '@/systems/maidSystem';
 import { personalityDescriptions, hireCostByLevel } from '@/data/maidNames';
 import { getAllUsedImages } from '@/data/maidImages';
+import {
+  getTrainingBlockedReason,
+  getTrainingCost,
+  MAID_SKILL_DETAILS,
+  MAID_SKILL_KEYS,
+  TRAINING_EXPERIENCE,
+  TRAINING_FATIGUE_COST,
+  TRAINING_STAMINA_COST,
+} from '@/systems/maidDevelopmentSystem';
 
 const roleLabels: Record<MaidRole, string> = {
   greeter: '迎宾',
@@ -189,6 +198,9 @@ export function MaidPanel() {
               onAssignRole={handleAssignRole}
               onFire={handleFireMaid}
               onToggleRest={handleToggleRest}
+              gameState={state}
+              onAllocateSkill={(maidId, skill) => dispatch({ type: 'ALLOCATE_MAID_SKILL_POINT', maidId, skill })}
+              onTrainSkill={(maidId, skill) => dispatch({ type: 'TRAIN_MAID_SKILL', maidId, skill })}
             />
           </div>
         )}
@@ -207,6 +219,9 @@ export function MaidPanel() {
             onAssignRole={handleAssignRole}
             onFire={handleFireMaid}
             onToggleRest={handleToggleRest}
+            gameState={state}
+            onAllocateSkill={(maidId, skill) => dispatch({ type: 'ALLOCATE_MAID_SKILL_POINT', maidId, skill })}
+            onTrainSkill={(maidId, skill) => dispatch({ type: 'TRAIN_MAID_SKILL', maidId, skill })}
             onClose={handleCloseMobileDetail}
             isMobile={true}
           />
@@ -241,10 +256,12 @@ function MaidListItem({ maid, selected, onClick }: MaidListItemProps) {
   const isResting = maid.status.isResting;
 
   return (
-    <div
+    <button
+      type="button"
       onClick={onClick}
+      aria-label={`查看${maid.name}的详情与专长培养`}
       className={`
-        p-3 rounded-xl cursor-pointer transition-all duration-200
+        w-full p-3 text-left rounded-xl cursor-pointer transition-all duration-200
         border-2
         ${selected
           ? 'border-pink-500 bg-pink-50'
@@ -288,7 +305,7 @@ function MaidListItem({ maid, selected, onClick }: MaidListItemProps) {
       {isLowStamina && !isResting && (
         <div className="mt-1 text-xs text-red-500">⚠️ 体力不足</div>
       )}
-    </div>
+    </button>
   );
 }
 
@@ -298,11 +315,24 @@ interface MaidDetailCardProps {
   onAssignRole: (maidId: string, role: MaidRole) => void;
   onFire: (maidId: string) => void;
   onToggleRest: (maidId: string) => void;
+  gameState: ReturnType<typeof useGame>['state'];
+  onAllocateSkill: (maidId: string, skill: MaidSkillKey) => void;
+  onTrainSkill: (maidId: string, skill: MaidSkillKey) => void;
   onClose?: () => void;
   isMobile?: boolean;
 }
 
-function MaidDetailCard({ maid, onAssignRole, onFire, onToggleRest, onClose, isMobile = false }: MaidDetailCardProps) {
+function MaidDetailCard({
+  maid,
+  onAssignRole,
+  onFire,
+  onToggleRest,
+  gameState,
+  onAllocateSkill,
+  onTrainSkill,
+  onClose,
+  isMobile = false,
+}: MaidDetailCardProps) {
   const [showFireConfirm, setShowFireConfirm] = useState(false);
   const expForNextLevel = getExperienceForLevel(maid.level);
   const expProgress = (maid.experience / expForNextLevel) * 100;
@@ -387,7 +417,66 @@ function MaidDetailCard({ maid, onAssignRole, onFire, onToggleRest, onClose, isM
         <StaminaBar value={maid.stamina} showLabel size="sm" />
         <MoodBar value={maid.mood} showLabel size="sm" />
         <ExperienceBar value={expProgress} showLabel size="sm" />
+        <div className="flex flex-wrap justify-between gap-1 text-xs text-gray-500">
+          <span>疲劳 {Math.round(maid.fatigue)} / 100</span>
+          <span>{maid.level >= 50 ? '已达等级上限' : `距升级还需 ${Math.max(0, expForNextLevel - maid.experience)} 经验`}</span>
+        </div>
       </div>
+
+      <section className="mb-4 border-t border-gray-100 pt-3" aria-labelledby="maid-development-heading">
+        <div className="mb-2 flex items-center justify-between gap-2">
+          <h4 id="maid-development-heading" className="font-semibold text-gray-800">专长培养</h4>
+          <span className="text-xs text-gray-500">可分配点数：{maid.skillPoints}</span>
+        </div>
+        <p className="mb-3 text-xs text-gray-500">
+          完成接待获得经验，升级可得 1 点专长；加点立即生效。选择服务提速、关怀争取好评，或应急应对高峰。
+        </p>
+        <p className="mb-3 text-xs text-gray-500">
+          每位女仆每天可研修一次，所选专长 +1 级。金币消耗见按钮，体力 -{TRAINING_STAMINA_COST}、疲劳 +{TRAINING_FATIGUE_COST}、经验 +{TRAINING_EXPERIENCE}。
+        </p>
+        <div className="space-y-2">
+          {MAID_SKILL_KEYS.map((skill) => {
+            const level = maid.skills[skill];
+            const cost = getTrainingCost(maid, skill);
+            const blockedReason = getTrainingBlockedReason(gameState, maid, skill);
+            const atCap = level >= 10;
+            return (
+              <div key={skill} className="border-b border-gray-100 pb-2.5 last:border-b-0">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-medium text-gray-800">{MAID_SKILL_DETAILS[skill].label}</span>
+                      <span className="text-xs text-gray-500">Lv.{level}/10</span>
+                    </div>
+                    <p className="mt-0.5 text-xs leading-4 text-gray-500">{MAID_SKILL_DETAILS[skill].description}</p>
+                  </div>
+                  <div className="flex shrink-0 gap-1.5">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={!maid.skillPoints || atCap}
+                      onClick={() => onAllocateSkill(maid.id, skill)}
+                      aria-label={`为${MAID_SKILL_DETAILS[skill].label}分配技能点`}
+                    >
+                      +1 点
+                    </Button>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={Boolean(blockedReason)}
+                      onClick={() => onTrainSkill(maid.id, skill)}
+                      aria-label={`研修${MAID_SKILL_DETAILS[skill].label}，消耗${cost}金币`}
+                    >
+                      研修 {cost} 金币
+                    </Button>
+                  </div>
+                </div>
+                {blockedReason && <p className="mt-1.5 text-xs text-amber-700">{blockedReason}</p>}
+              </div>
+            );
+          })}
+        </div>
+      </section>
 
       {/* Role Assignment */}
       <div className="mb-4">

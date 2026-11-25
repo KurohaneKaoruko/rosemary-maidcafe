@@ -21,6 +21,7 @@ import { isTauriDesktop } from '@/utils/platform';
 import { normalizeReputation } from '@/utils/formatters';
 import { createDefaultMaidSkills, normalizeMaidState } from '@/systems/maidSystem';
 import { normalizeStaffingState } from '@/systems/staffingSystem';
+import { normalizeServiceReport } from '@/systems/serviceReportSystem';
 
 const COMPACT_SCHEMA_VERSION = 2;
 const LOCAL_COMPACT_SAVE_KEY = `${GAME_CONSTANTS.SAVE_KEY}-compact-v2`;
@@ -73,6 +74,7 @@ interface CompactMaid {
   preferredShift: Maid['preferredShift'];
   skillPoints: number;
   skills: Maid['skills'];
+  lastTrainingDay?: number;
   hireDate: number;
 }
 
@@ -124,6 +126,7 @@ interface CompactSaveData {
   statistics: GameState['statistics'];
   reputation: number;
   staffing: StaffingState;
+  serviceReport?: GameState['serviceReport'];
 }
 
 interface SaveInfoData {
@@ -347,7 +350,20 @@ function normalizeLoadedState(state: GameState): GameState {
             skillPoints: Number.isFinite(maid.skillPoints) ? maid.skillPoints : 0,
             skills: maid.skills ?? createDefaultMaidSkills(),
           });
-          return normalized;
+          const hasActiveCustomer = Array.isArray(state.customers) && state.customers.some(
+            (customer) => customer.id === normalized.status.servingCustomerId &&
+              customer.servingMaidId === normalized.id && customer.status === 'waiting_order'
+          );
+          return {
+            ...normalized,
+            lastTrainingDay: Math.min(normalized.lastTrainingDay ?? 0, state.day),
+            status: hasActiveCustomer ? normalized.status : {
+              ...normalized.status,
+              isWorking: false,
+              currentTask: null,
+              servingCustomerId: null,
+            },
+          };
         })
       : [],
     notifications: Array.isArray(state.notifications) ? state.notifications : [],
@@ -356,6 +372,7 @@ function normalizeLoadedState(state: GameState): GameState {
     selectedCustomerId: state.selectedCustomerId ?? null,
     desktopUI: normalizeDesktopUI(state),
     staffing: normalizedStaffing,
+    serviceReport: normalizeServiceReport(state.serviceReport, state.day),
     activeIncident: null,
     incidentHistory: Array.isArray(state.incidentHistory) ? state.incidentHistory.slice(-20) : [],
     dailySummaryOpen: false,
@@ -393,6 +410,7 @@ function deflateMaids(maids: Maid[]): CompactMaid[] {
     preferredShift: maid.preferredShift,
     skillPoints: maid.skillPoints,
     skills: maid.skills,
+    lastTrainingDay: maid.lastTrainingDay ?? 0,
     hireDate: maid.hireDate,
   }));
 }
@@ -434,6 +452,7 @@ function inflateMaids(compactMaids: CompactMaid[]): Maid[] {
         guestCare: getNumber(maid.skills?.guestCare, 0, 0, 10),
         emergency: getNumber(maid.skills?.emergency, 0, 0, 10),
       },
+      lastTrainingDay: getNumber(maid.lastTrainingDay, 0, 0),
       hireDate: getNumber(maid.hireDate, Date.now(), 0),
     };
   });
@@ -613,6 +632,7 @@ function buildCompactSaveData(state: GameState): CompactSaveData {
     statistics: sanitizeStatistics(prepared.statistics),
     reputation: normalizeReputation(getNumber(prepared.reputation, initialGameState.reputation, 0)),
     staffing: normalizeStaffingState(prepared.staffing),
+    serviceReport: normalizeServiceReport(prepared.serviceReport, prepared.day),
   };
 }
 
@@ -675,6 +695,7 @@ function inflateCompactSaveData(compact: CompactSaveData): GameState {
     activeIncident: null,
     incidentHistory: [],
     staffing: normalizeStaffingState(compact.staffing ?? DEFAULT_STAFFING_STATE),
+    serviceReport: normalizeServiceReport(compact.serviceReport, day),
     achievements: inflateAchievements(Array.isArray(compact.achievements) ? compact.achievements : []),
     statistics: sanitizeStatistics(compact.statistics),
     tasks: inflateTasks(Array.isArray(compact.tasks) ? compact.tasks : [], day),

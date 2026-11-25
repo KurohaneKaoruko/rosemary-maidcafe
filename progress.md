@@ -1,5 +1,18 @@
 Original prompt: 修复一直没客人的bug
 
+## 2026-11 女仆成长与接待复盘
+
+- 以当前 pnpm workspace 的 `apps/web` 为实现基础。核对远程为 `KurohaneKaoruko/Rosemary-Maidcafe`，基线分支 `main`、提交 `d03ccee`，开始时工作区干净。
+- 发现并补通的主线：服务结果产生经验 → 升级奖励技能点 → 三专长分配 / 每日定向研修 → 接待复盘指导次日培养。
+- 保留现有服务、关怀、应急数值系统，不增加依赖、迁移引擎或更换全局状态。研修消耗金币与体力并增加疲劳，每名女仆每日一次。
+- 新日报记录本日服务量、流失、满意度、小费与女仆经验。紧凑存档增加可选字段；缺字段的旧存档自动补默认值，且释放没有对应顾客的工作占用。
+- 恢复依赖使用 `pnpm install --frozen-lockfile`，未修改依赖声明。恢复前测试/lint无法找到命令、构建缺少 `vite/client`；恢复后修改前基线为 90 测试通过、lint通过、build通过，仅有包体积提示。
+- 当前版本没有启用 i18n / AI 服务调用 / 导入导出入口，README 相关说明已依据实际源码更正。
+- 最终验证：`pnpm web:test` 174/174（9 个测试文件）、`pnpm web:lint`、`pnpm web:build`（含 TypeScript 检查）通过；`cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml` 与 `cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml` 通过，Rust 测试 2/2。
+- 浏览器实际完成雇佣、研修、服务升级、技能点分配及保存重载。第 2 天完整营业至 21:00，复盘为服务 6 单、流失 0、平均满意度 72、小费 59、接待经验 115；与首页及存档数据一致。点击次日按钮进入第 3 天 09:00，日报归零且研修重新可用，控制台无错误。
+- 实机同时修复窄窗口详情抽屉的滚动布局和关闭定时器清理，女仆卡片改为可键盘操作的按钮。
+- Windows 桌面调试版构建通过，产物为 `apps/desktop/src-tauri/target/debug/rosemary-maidcafe.exe`。原有 `beforeBuildCommand` 使用 POSIX 环境变量语法，直接在 Windows 构建会失败；本次通过临时 `--config` 将其覆盖为 `pnpm --filter @rosemary/web build`，并在 PowerShell 中设置 `$env:TAURI_BUILD = 'true'` 完成验证。未验证安装包生成和 Tauri 窗口的实际交互；Web 构建保留原有的 chunk 超过 500 kB 提示。
+
 - Investigated customer spawn path: `GameLoop` -> `TICK` -> `gameReducer` spawn section.
 - Identified brittle points where invalid numeric values (`NaN`/negative) can freeze spawn progression (`customerSpawnMs`, `spawnIntervalMs`, native `nextSpawnMs`).
 - Added reducer-side sanitization and native->TS fallback spawn guard.

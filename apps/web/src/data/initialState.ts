@@ -74,6 +74,15 @@ export const initialGameState: GameState = {
     perfectServicesCount: 0,
     maidsHired: 0,
   },
+  serviceReport: {
+    day: 1,
+    servedCount: 0,
+    lostCount: 0,
+    satisfactionTotal: 0,
+    tipsEarned: 0,
+    experienceEarned: 0,
+    byMaid: {},
+  },
   
   // 声望 - 初始50
   reputation: 50,

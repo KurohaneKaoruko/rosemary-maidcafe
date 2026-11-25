@@ -30,11 +30,18 @@ export function BottomDrawer({
   const [dragStartY, setDragStartY] = useState(0);
   const [currentTranslateY, setCurrentTranslateY] = useState(0);
   const [isClosing, setIsClosing] = useState(false);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => () => {
+    if (closeTimerRef.current !== null) clearTimeout(closeTimerRef.current);
+  }, []);
 
   // Handle close with animation
   const handleClose = useCallback(() => {
+    if (closeTimerRef.current !== null) return;
     setIsClosing(true);
-    setTimeout(() => {
+    closeTimerRef.current = setTimeout(() => {
+      closeTimerRef.current = null;
       setIsClosing(false);
       setCurrentTranslateY(0);
       onClose();
@@ -159,6 +166,7 @@ export function BottomDrawer({
         ref={drawerRef}
         className={`
           absolute bottom-0 left-0 right-0
+          flex flex-col overflow-hidden
           bg-white rounded-t-2xl shadow-2xl
           ${heightStyles[height]}
           transform transition-transform
@@ -177,7 +185,7 @@ export function BottomDrawer({
       >
         {/* Drag Handle */}
         <div
-          className="flex justify-center pt-3 pb-2 cursor-grab active:cursor-grabbing touch-target"
+          className="flex shrink-0 justify-center pt-3 pb-2 cursor-grab active:cursor-grabbing touch-target"
           onMouseDown={handleMouseDown}
           onTouchStart={handleTouchStart}
           onTouchMove={handleTouchMove}
@@ -188,7 +196,7 @@ export function BottomDrawer({
 
         {/* Header */}
         {(title || showCloseButton) && (
-          <div className="flex items-center justify-between px-4 pb-3 border-b border-gray-100">
+          <div className="flex shrink-0 items-center justify-between px-4 pb-3 border-b border-gray-100">
             {title && (
               <h2
                 id="drawer-title"
@@ -222,7 +230,7 @@ export function BottomDrawer({
         )}
 
         {/* Body */}
-        <div className="px-4 py-4 overflow-y-auto flex-1" style={{ maxHeight: 'calc(100% - 60px)' }}>
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-4">
           {children}
         </div>
       </div>

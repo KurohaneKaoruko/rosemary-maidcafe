@@ -2,6 +2,54 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+#[cfg(test)]
+mod development_tests {
+    use super::*;
+
+    fn fixture() -> (MaidState, StaffingState) {
+        let maid = MaidState {
+            id: "maid".into(), name: "小雪".into(), avatar: String::new(), personality: "cool".into(),
+            stats: MaidStats { charm: 40.0, skill: 40.0, stamina: 40.0, speed: 30.0 },
+            experience: 0.0, level: 1, role: ROLE_SERVER.into(),
+            status: MaidStatus { is_working: false, is_resting: false, current_task: None, serving_customer_id: None },
+            mood: 100.0, stamina: 100.0, fatigue: 0.0, consecutive_work_days: 0,
+            preferred_shift: SHIFT_MORNING.into(), skill_points: 0, skills: MaidSkills::default(), hire_date: 0,
+        };
+        let shift = StaffingShiftConfig { role_priority: vec![ROLE_SERVER.into()], allow_cross_role: true };
+        let staffing = StaffingState {
+            shifts: StaffingShifts { morning: shift.clone(), peak: shift.clone(), evening: shift },
+            auto_rest: StaffingAutoRestConfig { enabled: true, stamina_threshold: 20.0, mood_threshold: 30.0, fatigue_threshold: 80.0 },
+            active_boost: None,
+        };
+        (maid, staffing)
+    }
+
+    #[test]
+    fn service_is_stronger_on_quiet_shifts_and_emergency_is_stronger_under_pressure() {
+        let (mut service, staffing) = fixture();
+        let mut emergency = service.clone();
+        service.skills.service = 1.0;
+        emergency.skills.emergency = 1.0;
+
+        assert!(calculate_service_progress_multiplier(&service, SHIFT_MORNING, 1, &staffing)
+            > calculate_service_progress_multiplier(&emergency, SHIFT_MORNING, 1, &staffing));
+        assert!(calculate_service_progress_multiplier(&emergency, SHIFT_PEAK, 1, &staffing)
+            > calculate_service_progress_multiplier(&service, SHIFT_PEAK, 1, &staffing));
+        assert!(calculate_service_progress_multiplier(&emergency, SHIFT_MORNING, 3, &staffing)
+            > calculate_service_progress_multiplier(&service, SHIFT_MORNING, 3, &staffing));
+    }
+
+    #[test]
+    fn guest_care_increases_satisfaction_without_changing_service_speed() {
+        let (maid, staffing) = fixture();
+        let mut trained = maid.clone();
+        trained.skills.guest_care = 1.0;
+        assert_eq!(calculate_satisfaction_bonus(&trained, &staffing) - calculate_satisfaction_bonus(&maid, &staffing), 2.0);
+        assert_eq!(calculate_service_progress_multiplier(&trained, SHIFT_PEAK, 3, &staffing),
+            calculate_service_progress_multiplier(&maid, SHIFT_PEAK, 3, &staffing));
+    }
+}
+
 const SHIFT_MORNING: &str = "morning";
 const SHIFT_PEAK: &str = "peak";
 const SHIFT_EVENING: &str = "evening";
@@ -1052,9 +1100,9 @@ fn calculate_service_progress_multiplier(
     let shift_bonus = if maid.preferred_shift == shift { 0.08 } else { -0.04 };
     let service_skill_bonus = maid.skills.service * 0.06;
     let emergency_skill_bonus = if shift == SHIFT_PEAK || waiting_count >= 3 {
-        maid.skills.emergency * 0.05
+        maid.skills.emergency * 0.09
     } else {
-        maid.skills.emergency * 0.02
+        maid.skills.emergency * 0.01
     };
     let fatigue_penalty = maid.fatigue * 0.0035;
     let streak_penalty = f64::from(maid.consecutive_work_days) * 0.02;

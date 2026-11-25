@@ -1,5 +1,5 @@
 import { useEffect, useRef, useCallback } from 'react';
-import { GameState, GameAction } from '@/types';
+import { GameState, GameAction, NativeStaffingPatch } from '@/types';
 import { GAME_CONSTANTS } from '@/data/initialState';
 import { requestNativeStaffingPatch } from '@/systems/nativeStaffingBridge';
 
@@ -18,7 +18,6 @@ export function useGameLoop(
   const stateRef = useRef(state);
   const configRef = useRef({ speedMultiplier, tickInterval });
   const dispatchRef = useRef(dispatch);
-  const nativePatchInFlightRef = useRef(false);
 
   useEffect(() => {
     stateRef.current = state;
@@ -36,44 +35,56 @@ export function useGameLoop(
 
   useEffect(() => {
     let frameId: number;
-    let lastTime = 0;
+    let active = true;
+    let nativePatchInFlight = false;
+    let lastTickState: GameState | null = null;
+    let lastTime: number | null = null;
     let accumulated = 0;
 
-    const loop = (currentTime: number) => {
-      if (lastTime === 0) {
-        lastTime = currentTime;
+    const tick = async (snapshot: GameState, interval: number) => {
+      nativePatchInFlight = true;
+      lastTickState = snapshot;
+
+      try {
+        let patch: NativeStaffingPatch | null = null;
+        try {
+          patch = await requestNativeStaffingPatch(snapshot, GAME_CONSTANTS.TIME_INCREMENT);
+        } catch {
+          // Unexpected bridge failures still advance through the TypeScript simulation.
+        }
+
+        if (!active || stateRef.current !== snapshot || snapshot.isPaused || !snapshot.isBusinessHours) {
+          accumulated = 0;
+          lastTime = null;
+          return;
+        }
+
+        if (patch) {
+          dispatchRef.current({ type: 'APPLY_NATIVE_STAFFING_PATCH', patch, sourceState: snapshot });
+        }
+        dispatchRef.current({ type: 'TICK', deltaTime: interval });
+      } finally {
+        nativePatchInFlight = false;
       }
+    };
+
+    const loop = (currentTime: number) => {
+      if (!active) return;
 
       const currentState = stateRef.current;
       const { speedMultiplier: speed, tickInterval: interval } = configRef.current;
 
-      const deltaTime = currentTime - lastTime;
+      const deltaTime = lastTime === null ? 0 : currentTime - lastTime;
       lastTime = currentTime;
 
       if (!currentState.isPaused && currentState.isBusinessHours) {
-        accumulated += deltaTime * speed * currentState.gameSpeed;
+        // Preserve a small backlog without bursting after a slow native call or background tab.
+        accumulated = Math.min(accumulated + deltaTime * speed * currentState.gameSpeed, interval * 2);
 
-        if (accumulated >= interval) {
-          const tickCount = Math.floor(accumulated / interval);
-          accumulated %= interval;
-
-          if (tickCount > 0 && !nativePatchInFlightRef.current) {
-            nativePatchInFlightRef.current = true;
-            const snapshot = stateRef.current;
-            void requestNativeStaffingPatch(snapshot, GAME_CONSTANTS.TIME_INCREMENT)
-              .then((patch) => {
-                if (patch) {
-                  dispatchRef.current({ type: 'APPLY_NATIVE_STAFFING_PATCH', patch });
-                }
-              })
-              .finally(() => {
-                nativePatchInFlightRef.current = false;
-              });
-          }
-
-          for (let i = 0; i < tickCount; i++) {
-            dispatchRef.current({ type: 'TICK', deltaTime: interval });
-          }
+        // Wait for the previous tick to commit before requesting the same snapshot again.
+        if (accumulated >= interval && !nativePatchInFlight && currentState !== lastTickState) {
+          accumulated -= interval;
+          void tick(currentState, interval);
         }
       } else {
         accumulated = 0;
@@ -85,6 +96,7 @@ export function useGameLoop(
     frameId = requestAnimationFrame(loop);
 
     return () => {
+      active = false;
       cancelAnimationFrame(frameId);
     };
   }, []);

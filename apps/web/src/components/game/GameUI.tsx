@@ -182,6 +182,7 @@ export function GameUI() {
         facility={state.facility}
         customersServedToday={customersServedToday}
         statistics={state.statistics}
+        serviceReport={state.serviceReport}
       />
       
       <SaveLoadModal

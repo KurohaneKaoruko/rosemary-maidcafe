@@ -4,17 +4,20 @@ import {
   DailyFinance,
   Season,
   FloatingWindowId,
+  Maid,
+  MaidSkillKey,
 } from '@/types';
 import { initialGameState, GAME_CONSTANTS } from '@/data/initialState';
 import {
   normalizeMaidState,
+  addExperience,
   startService,
   updateMaidMood,
   updateMaidStamina,
   updateServiceProgress as updateMaidServiceProgress,
 } from '@/systems/maidSystem';
 import { checkAchievements } from '@/systems/achievementSystem';
-import { calculateRewards, calculateSatisfaction, completeService, generateCustomer, generateOrder, getSpawnInterval, handlePatienceTimeout, shouldCustomerLeave, startCustomerService, updateCustomerServiceProgress, updatePatience } from '@/systems/customerSystem';
+import { completeService, generateCustomer, generateOrder, getSpawnInterval, handlePatienceTimeout, shouldCustomerLeave, startCustomerService, updateCustomerServiceProgress, updatePatience } from '@/systems/customerSystem';
 import { calculateDailyOperatingCost } from '@/systems/financeSystem';
 import {
   applyTaskEvent,
@@ -24,14 +27,12 @@ import {
 } from '@/systems/taskSystem';
 import { getAreaUnlockCost, getCafeUpgradeCost, getEquipmentUpgradeCost } from '@/systems/facilitySystem';
 import {
-  applyServiceComboToRewards,
   getServiceComboTier,
 } from '@/systems/comboSystem';
 import {
   applyAutoRestPolicy,
   applyFatigueTick,
   getCurrentShift,
-  getMaidSatisfactionBonus,
   getServiceProgressMultiplier,
   getSpawnIntervalWithStaffing,
   normalizeRolePriority,
@@ -41,6 +42,17 @@ import {
   tickStaffingBoost,
 } from '@/systems/staffingSystem';
 import { normalizeReputation } from '@/utils/formatters';
+import { calculateServiceSettlement } from '@/systems/serviceSettlementSystem';
+import { createServiceReport, normalizeServiceReport, recordLostCustomer, recordService } from '@/systems/serviceReportSystem';
+import {
+  getTrainingBlockedReason,
+  getTrainingCost,
+  MAID_SKILL_DETAILS,
+  MAID_SKILL_KEYS,
+  TRAINING_EXPERIENCE,
+  TRAINING_FATIGUE_COST,
+  TRAINING_STAMINA_COST,
+} from '@/systems/maidDevelopmentSystem';
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
@@ -165,6 +177,140 @@ function getNextSeason(currentSeason: Season): Season {
   return seasons[(currentIndex + 1) % 4];
 }
 
+function isMaidSkillKey(value: unknown): value is MaidSkillKey {
+  return typeof value === 'string' && MAID_SKILL_KEYS.includes(value as MaidSkillKey);
+}
+
+function resetCustomerToSeated(customer: GameState['customers'][number]) {
+  return {
+    ...customer,
+    status: 'seated' as const,
+    serviceProgress: undefined,
+    serviceStartTime: undefined,
+    servingMaidId: undefined,
+  };
+}
+
+function releaseMaid(maid: Maid): Maid {
+  return {
+    ...maid,
+    status: {
+      ...maid.status,
+      isWorking: false,
+      currentTask: null,
+      servingCustomerId: null,
+    },
+  };
+}
+
+function clearMaidBoundCustomers(
+  customers: GameState['customers'],
+  maidId: string,
+  servingCustomerId: string | null | undefined
+) {
+  return customers.map((customer) =>
+    customer.status === 'waiting_order' &&
+    (customer.servingMaidId === maidId || customer.id === servingCustomerId)
+      ? resetCustomerToSeated(customer)
+      : customer
+  );
+}
+
+function canAssignService(maid: Maid, customer: GameState['customers'][number], customers: GameState['customers']): boolean {
+  return (
+    customer.status === 'seated' &&
+    customer.servingMaidId == null &&
+    !customers.some((candidate) => candidate.status === 'waiting_order' && candidate.id !== customer.id && candidate.servingMaidId === maid.id) &&
+    !maid.status.isResting &&
+    !maid.status.isWorking &&
+    maid.status.servingCustomerId === null &&
+    maid.stamina >= 10
+  );
+}
+
+function notifyState(
+  state: GameState,
+  type: GameState['notifications'][number]['type'],
+  message: string,
+  prefix: string
+): GameState {
+  const timestamp = Date.now();
+  return {
+    ...state,
+    notifications: [
+      ...state.notifications,
+      { id: `${prefix}_${timestamp}`, type, message, timestamp },
+    ].slice(-50),
+  };
+}
+
+function settleDailyFinances(state: GameState): GameState {
+  if (state.finance.history.some((entry) => entry.day === state.day)) {
+    return {
+      ...state,
+      isPaused: true,
+      isBusinessHours: false,
+      dailySummaryOpen: true,
+      time: GAME_CONSTANTS.BUSINESS_END_TIME,
+    };
+  }
+
+  const dailyOperatingCost = calculateDailyOperatingCost(state.maids, state.facility);
+  const dailyFinance: DailyFinance = {
+    day: state.day,
+    revenue: state.finance.dailyRevenue,
+    expenses: state.finance.dailyExpenses + dailyOperatingCost,
+    profit: state.finance.dailyRevenue - (state.finance.dailyExpenses + dailyOperatingCost),
+  };
+
+  return {
+    ...state,
+    isPaused: true,
+    isBusinessHours: false,
+    dailySummaryOpen: true,
+    time: GAME_CONSTANTS.BUSINESS_END_TIME,
+    finance: {
+      ...state.finance,
+      gold: Math.max(0, state.finance.gold - dailyOperatingCost),
+      history: [...state.finance.history, dailyFinance].slice(-7),
+    },
+  };
+}
+
+function normalizeServiceBindings(maids: Maid[], customers: GameState['customers']) {
+  const maidById = new Map(maids.map((maid) => [maid.id, maid] as const));
+  const validBindings = new Set<string>();
+  const normalizedCustomers = customers.map((customer) => {
+    if (customer.status !== 'waiting_order') {
+      return customer.servingMaidId ? { ...customer, servingMaidId: undefined } : customer;
+    }
+
+    const maid = customer.servingMaidId ? maidById.get(customer.servingMaidId) : undefined;
+    if (
+      !maid ||
+      maid.status.isResting ||
+      !maid.status.isWorking ||
+      maid.status.servingCustomerId !== customer.id
+    ) {
+      return resetCustomerToSeated(customer);
+    }
+
+    validBindings.add(`${maid.id}:${customer.id}`);
+    return customer;
+  });
+  const normalizedMaids = maids.map((maid) => {
+    const customerId = maid.status.servingCustomerId;
+    if (validBindings.has(`${maid.id}:${customerId}`)) {
+      return maid;
+    }
+    return customerId || (maid.status.isWorking && maid.status.currentTask === 'serving')
+      ? releaseMaid(maid)
+      : maid;
+  });
+
+  return { maids: normalizedMaids, customers: normalizedCustomers };
+}
+
 /**
  * 计算咖啡厅升级成本
  */
@@ -221,6 +367,7 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
       const notifications = [...state.notifications];
       let reputation = normalizeReputation(state.reputation);
       let tasks = state.tasks;
+      let serviceReport = normalizeServiceReport(state.serviceReport, state.day);
       const staffing = useNativeStaffing
         ? normalizeStaffingState(state.staffing)
         : tickStaffingBoost(normalizeStaffingState(state.staffing), deltaMinutes);
@@ -389,7 +536,13 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
           const previousStreak = nextRuntime.customerStreak ?? 0;
           const degradedStreak = Math.max(0, previousStreak - 3);
           reputation = normalizeReputation(reputation - reputationPenalty);
-          customersById.set(customer.id, leavingCustomer);
+          for (const relatedMaid of maidsById.values()) {
+            if (relatedMaid.status.servingCustomerId === customer.id) {
+              maidsById.set(relatedMaid.id, releaseMaid(relatedMaid));
+            }
+          }
+          customersById.set(customer.id, { ...leavingCustomer, servingMaidId: undefined });
+          serviceReport = recordLostCustomer(serviceReport);
           nextRuntime.customerStatusTicks[customer.id] = 1;
           nextRuntime.customerStreak = degradedStreak;
           notifications.push({
@@ -420,15 +573,34 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
       let completedTipTotal = 0;
       let completedReputationTotal = 0;
       let maxCompletedSatisfaction = 0;
+      let completedPerfectCount = 0;
 
       const customersListForProgress = [...customersById.values()];
+      const waitingCountForProgress = customersListForProgress.filter(
+        (customer) => customer.status === 'seated' || customer.status === 'waiting_order'
+      ).length;
       for (const customer of customersListForProgress) {
-        if (customer.status !== 'waiting_order' || !customer.servingMaidId) {
+        if (customer.status !== 'waiting_order') {
           continue;
         }
 
-        const maid = maidsById.get(customer.servingMaidId);
-        if (!maid) {
+        const maid = customer.servingMaidId ? maidsById.get(customer.servingMaidId) : undefined;
+        if (
+          !maid ||
+          !maid.status.isWorking ||
+          maid.status.isResting ||
+          maid.status.servingCustomerId !== customer.id
+        ) {
+          if (maid?.status.servingCustomerId === customer.id) {
+            maidsById.set(maid.id, releaseMaid(maid));
+          }
+          const linkedMaid = [...maidsById.values()].find(
+            (candidate) => candidate.status.servingCustomerId === customer.id
+          );
+          if (linkedMaid) {
+            maidsById.set(linkedMaid.id, releaseMaid(linkedMaid));
+          }
+          customersById.set(customer.id, resetCustomerToSeated(customer));
           continue;
         }
 
@@ -447,7 +619,7 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
                 getServiceProgressMultiplier(
                   maid,
                   currentShift,
-                  customersById.size,
+                  waitingCountForProgress,
                   staffing
                 );
               const fallbackBaseDelta = Math.max(
@@ -457,29 +629,12 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
               const baseDelta = nativeProfile?.baseServiceProgressDelta ?? fallbackBaseDelta;
               return Math.min(currentProgress + baseDelta * progressMultiplier, 100);
             })();
-        const serviceCompleted = nativeProgressUpdate?.completed === true || newProgress >= 100;
+        const serviceCompleted = newProgress >= 100;
         if (serviceCompleted) {
-          const nativeOutcome = nativeFrame?.serviceOutcomes?.[customer.id];
-          const waitTime = customer.serviceStartTime ? (Date.now() - customer.serviceStartTime) / 60000 : 0;
           const streakBefore = nextRuntime.customerStreak ?? 0;
           const comboTierBefore = getServiceComboTier(streakBefore);
-          const satisfaction = nativeOutcome
-            ? clamp(nativeOutcome.satisfaction, 0, 100)
-            : clamp(
-                calculateSatisfaction(maid, customer, waitTime) +
-                  (nativeProfile?.satisfactionBonus ?? getMaidSatisfactionBonus(maid, staffing)),
-                0,
-                100
-              );
-          const rewards = nativeOutcome
-            ? {
-                gold: nativeOutcome.gold,
-                tip: nativeOutcome.tip,
-                reputation: nativeOutcome.reputation,
-                maidExperience: nativeOutcome.maidExperience,
-                comboMultiplier: nativeOutcome.comboMultiplier,
-              }
-            : applyServiceComboToRewards(calculateRewards(customer, maid), streakBefore);
+          const settlement = calculateServiceSettlement(maid, customer, 0, staffing, streakBefore);
+          const { satisfaction, rewards } = settlement;
           completedServiceCount += 1;
           if (customer.type === 'vip') {
             completedVipCount += 1;
@@ -488,18 +643,32 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
           completedTipTotal += rewards.tip;
           completedReputationTotal += rewards.reputation;
           maxCompletedSatisfaction = Math.max(maxCompletedSatisfaction, satisfaction);
+          if (satisfaction >= 90) {
+            completedPerfectCount += 1;
+          }
 
-          maidsById.set(maid.id, {
-            ...maid,
-            status: {
-              ...maid.status,
-              isWorking: false,
-              currentTask: null,
-              servingCustomerId: null,
-            },
+          const experiencedMaid = addExperience(maid, rewards.maidExperience);
+          maidsById.set(maid.id, releaseMaid(experiencedMaid));
+          if (experiencedMaid.level > maid.level) {
+            notifications.push({
+              id: `maid_level_up_${maid.id}_${customer.id}_${Date.now()}`,
+              type: 'success',
+              message: `${maid.name} 升至 Lv.${experiencedMaid.level}，获得技能点`,
+              timestamp: Date.now(),
+            });
+          }
+
+          customersById.set(customer.id, {
+            ...completeService(settlement.customer),
+            servingMaidId: undefined,
           });
-
-          customersById.set(customer.id, completeService({ ...customer, satisfaction }));
+          serviceReport = recordService(
+            serviceReport,
+            maid,
+            satisfaction,
+            rewards.tip,
+            rewards.maidExperience
+          );
           nextRuntime.customerStatusTicks[customer.id] = 2;
           nextRuntime.customersServedToday = (nextRuntime.customersServedToday ?? 0) + 1;
           nextRuntime.customerStreak = streakBefore + 1;
@@ -514,30 +683,6 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
           }
         } else {
           customersById.set(customer.id, updateCustomerServiceProgress(customer, newProgress));
-        }
-      }
-
-      const nativeServiceMetrics = nativeFrame?.serviceMetrics;
-      if (useNativeStaffing && nativeServiceMetrics) {
-        completedServiceCount = Math.max(
-          0,
-          Math.floor(nativeServiceMetrics.completedCount ?? completedServiceCount)
-        );
-        completedVipCount = Math.max(
-          0,
-          Math.floor(nativeServiceMetrics.completedVipCount ?? completedVipCount)
-        );
-        if (Number.isFinite(nativeServiceMetrics.goldTotal)) {
-          completedGoldTotal = nativeServiceMetrics.goldTotal;
-        }
-        if (Number.isFinite(nativeServiceMetrics.tipTotal)) {
-          completedTipTotal = nativeServiceMetrics.tipTotal;
-        }
-        if (Number.isFinite(nativeServiceMetrics.reputationTotal)) {
-          completedReputationTotal = nativeServiceMetrics.reputationTotal;
-        }
-        if (Number.isFinite(nativeServiceMetrics.maxSatisfaction)) {
-          maxCompletedSatisfaction = clamp(nativeServiceMetrics.maxSatisfaction, 0, 100);
         }
       }
 
@@ -570,7 +715,9 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
             totalCustomersServed: nextTotalCustomersServed,
             totalRevenue: nextTotalRevenue,
             totalTipsEarned: state.statistics.totalTipsEarned + completedTipTotal,
+            perfectServicesCount: state.statistics.perfectServicesCount + completedPerfectCount,
           },
+          serviceReport,
         };
 
         reputation = normalizeReputation(reputation + completedReputationTotal);
@@ -597,12 +744,7 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
           if (!maid || !customer || customer.status !== 'seated') {
             continue;
           }
-          if (
-            maid.status.isResting ||
-            maid.status.isWorking ||
-            maid.status.servingCustomerId !== null ||
-            maid.stamina < 10
-          ) {
+          if (!canAssignService(maid, customer, [...customersById.values()])) {
             continue;
           }
 
@@ -612,14 +754,17 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
           assignedCustomerIds.add(customerId);
         }
       } else {
-        const waitingCustomers = [...customersById.values()].filter(c => c.status === 'seated');
+        const waitingCustomers = [...customersById.values()].filter(
+          (customer) => customer.status === 'seated' && customer.servingMaidId == null
+        );
         if (waitingCustomers.length > 0) {
           const availableMaids = [...maidsById.values()].filter(
-            m =>
-              !m.status.isResting &&
-              !m.status.isWorking &&
-              m.status.servingCustomerId === null &&
-              m.stamina >= 10
+              m =>
+                !m.status.isResting &&
+                !m.status.isWorking &&
+                m.status.servingCustomerId === null &&
+                m.stamina >= 10 &&
+                ![...customersById.values()].some((customer) => customer.status === 'waiting_order' && customer.servingMaidId === m.id)
           );
 
           if (availableMaids.length > 0) {
@@ -647,6 +792,9 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
             for (let i = 0; i < assignCount; i++) {
               const maid = sortedMaids[i];
               const customer = sortedCustomers[i];
+              if (!canAssignService(maid, customer, [...customersById.values()])) {
+                continue;
+              }
               maidsById.set(maid.id, startService(maid, customer.id));
               customersById.set(customer.id, startCustomerService(customer, maid.id));
             }
@@ -802,6 +950,7 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
         incidentHistory,
         achievements,
         tasks,
+        serviceReport,
         finance: {
           ...state.finance,
           gold: state.finance.gold + achievementRewardGold,
@@ -813,28 +962,7 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
       if (!isClosingTick) {
         return intermediateState;
       }
-
-      const dailyOperatingCost = calculateDailyOperatingCost(intermediateState.maids, intermediateState.facility);
-      const dailyFinance: DailyFinance = {
-        day: intermediateState.day,
-        revenue: intermediateState.finance.dailyRevenue,
-        expenses: intermediateState.finance.dailyExpenses + dailyOperatingCost,
-        profit: intermediateState.finance.dailyRevenue - (intermediateState.finance.dailyExpenses + dailyOperatingCost),
-      };
-      const newHistory = [...intermediateState.finance.history, dailyFinance].slice(-7);
-
-      return {
-        ...intermediateState,
-        isPaused: true,
-        isBusinessHours: false,
-        dailySummaryOpen: true,
-        time: GAME_CONSTANTS.BUSINESS_END_TIME,
-        finance: {
-          ...intermediateState.finance,
-          gold: Math.max(0, intermediateState.finance.gold - dailyOperatingCost),
-          history: newHistory,
-        },
-      };
+      return settleDailyFinances(intermediateState);
     }
 
     case 'TOGGLE_PAUSE': {
@@ -852,34 +980,17 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
     }
 
     case 'END_DAY': {
-      // 计算日常运营成本
-      const dailyOperatingCost = calculateDailyOperatingCost(state.maids, state.facility);
-      
-      // 记录当日财务到历史
-      const dailyFinance: DailyFinance = {
-        day: state.day,
-        revenue: state.finance.dailyRevenue,
-        expenses: state.finance.dailyExpenses + dailyOperatingCost,
-        profit: state.finance.dailyRevenue - (state.finance.dailyExpenses + dailyOperatingCost),
-      };
-      
-      // 保留最近7天的历史
-      const newHistory = [...state.finance.history, dailyFinance].slice(-7);
-      
-      return {
-        ...state,
-        isPaused: true,
-        isBusinessHours: false,
-        dailySummaryOpen: true,
-        finance: {
-          ...state.finance,
-          gold: Math.max(0, state.finance.gold - dailyOperatingCost),
-          history: newHistory,
-        },
-      };
+      if (!state.isBusinessHours || state.finance.history.some((entry) => entry.day === state.day)) {
+        return state;
+      }
+      return settleDailyFinances(state);
     }
 
     case 'START_NEW_DAY': {
+      if (state.isBusinessHours && state.time < GAME_CONSTANTS.BUSINESS_END_TIME) {
+        return state;
+      }
+
       const newDay = state.day + 1;
       
       // 检查是否需要切换季节
@@ -921,6 +1032,7 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
           ...state.statistics,
           totalDaysPlayed: state.statistics.totalDaysPlayed + 1,
         },
+        serviceReport: createServiceReport(newDay),
         // 新的一天：状态重置，但保留疲劳体系带来的连续经营压力
         maids: state.maids.map((maid) => {
           const normalized = normalizeMaidState(maid);
@@ -971,9 +1083,15 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
     }
 
     case 'FIRE_MAID': {
+      const maid = state.maids.find((candidate) => candidate.id === action.maidId);
+      if (!maid) {
+        return state;
+      }
+
       return {
         ...state,
         maids: state.maids.filter(maid => maid.id !== action.maidId),
+        customers: clearMaidBoundCustomers(state.customers, maid.id, maid.status.servingCustomerId),
         selectedMaidId: state.selectedMaidId === action.maidId ? null : state.selectedMaidId,
       };
     }
@@ -1001,6 +1119,11 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
     }
 
     case 'TOGGLE_MAID_REST': {
+      const maid = state.maids.find((candidate) => candidate.id === action.maidId);
+      if (!maid) {
+        return state;
+      }
+
       return {
         ...state,
         maids: state.maids.map(maid =>
@@ -1017,6 +1140,7 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
               }
             : maid
         ),
+        customers: clearMaidBoundCustomers(state.customers, maid.id, maid.status.servingCustomerId),
       };
     }
 
@@ -1084,15 +1208,22 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
     }
 
     case 'ALLOCATE_MAID_SKILL_POINT': {
+      if (!isMaidSkillKey(action.skill)) {
+        return notifyState(state, 'warning', '技能专长无效，未分配技能点', 'skill_point_invalid');
+      }
+      const targetMaid = state.maids.find((maid) => maid.id === action.maidId);
+      if (!targetMaid || !Number.isInteger(targetMaid.skillPoints) || targetMaid.skillPoints < 1) {
+        return state;
+      }
+      const currentLevel = targetMaid.skills[action.skill];
+      if (!Number.isInteger(currentLevel) || currentLevel < 0 || currentLevel >= 10) {
+        return state;
+      }
+
       return {
         ...state,
         maids: state.maids.map((maid) => {
-          if (maid.id !== action.maidId || maid.skillPoints <= 0) {
-            return maid;
-          }
-
-          const currentLevel = maid.skills[action.skill];
-          if (currentLevel >= 10) {
+          if (maid.id !== action.maidId) {
             return maid;
           }
 
@@ -1105,6 +1236,73 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
             },
           };
         }),
+        notifications: [
+          ...state.notifications,
+          {
+            id: `skill_point_${targetMaid.id}_${action.skill}_${Date.now()}`,
+            type: 'success' as const,
+            message: `${targetMaid.name} 的${MAID_SKILL_DETAILS[action.skill].label}提升至 ${currentLevel + 1} 级`,
+            timestamp: Date.now(),
+          },
+        ].slice(-50),
+      };
+    }
+
+    case 'TRAIN_MAID_SKILL': {
+      if (!isMaidSkillKey(action.skill)) {
+        return notifyState(state, 'warning', '研修失败：技能专长无效', 'maid_training_invalid');
+      }
+      const maid = state.maids.find((candidate) => candidate.id === action.maidId);
+      if (!maid) {
+        return notifyState(state, 'warning', '研修失败：找不到这名女仆', 'maid_training_missing');
+      }
+      const blockedReason = getTrainingBlockedReason(state, maid, action.skill);
+      if (blockedReason) {
+        return notifyState(state, 'warning', `研修失败：${blockedReason}`, `maid_training_blocked_${maid.id}`);
+      }
+
+      const cost = getTrainingCost(maid, action.skill);
+      const experiencedMaid = addExperience(
+        {
+          ...maid,
+          stamina: clamp(maid.stamina - TRAINING_STAMINA_COST, 0, 100),
+          fatigue: clamp(maid.fatigue + TRAINING_FATIGUE_COST, 0, 100),
+          lastTrainingDay: state.day,
+          skills: {
+            ...maid.skills,
+            [action.skill]: maid.skills[action.skill] + 1,
+          },
+        },
+        TRAINING_EXPERIENCE
+      );
+      const skillLabel = MAID_SKILL_DETAILS[action.skill].label;
+      const notifications = [
+        ...state.notifications,
+        {
+          id: `maid_training_${maid.id}_${state.day}_${action.skill}_${Date.now()}`,
+          type: 'success' as const,
+          message: `${maid.name} 完成${skillLabel}研修，专长提升至 ${experiencedMaid.skills[action.skill]} 级`,
+          timestamp: Date.now(),
+        },
+      ];
+      if (experiencedMaid.level > maid.level) {
+        notifications.push({
+          id: `maid_level_up_training_${maid.id}_${state.day}_${Date.now()}`,
+          type: 'success',
+          message: `${maid.name} 升至 Lv.${experiencedMaid.level}，获得技能点`,
+          timestamp: Date.now(),
+        });
+      }
+
+      return {
+        ...state,
+        maids: state.maids.map((candidate) => candidate.id === maid.id ? experiencedMaid : candidate),
+        finance: {
+          ...state.finance,
+          gold: state.finance.gold - cost,
+          dailyExpenses: state.finance.dailyExpenses + cost,
+        },
+        notifications: notifications.slice(-50),
       };
     }
 
@@ -1131,45 +1329,22 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
       return {
         ...state,
         customers: state.customers.filter(customer => customer.id !== action.customerId),
+        maids: state.maids.map((maid) =>
+          maid.status.servingCustomerId === action.customerId ? releaseMaid(maid) : maid
+        ),
         selectedCustomerId: state.selectedCustomerId === action.customerId ? null : state.selectedCustomerId,
       };
     }
 
-    case 'SERVE_CUSTOMER': {
-      // 更新女仆状态
-      const updatedMaids = state.maids.map(maid =>
-        maid.id === action.maidId
-          ? {
-              ...maid,
-              status: {
-                ...maid.status,
-                isWorking: true,
-                currentTask: 'serving',
-                servingCustomerId: action.customerId,
-              },
-            }
-          : maid
-      );
-
-      // 更新顾客状态
-      const updatedCustomers = state.customers.map(customer =>
-        customer.id === action.customerId
-          ? { ...customer, status: 'waiting_order' as const }
-          : customer
-      );
-
-      return {
-        ...state,
-        maids: updatedMaids,
-        customers: updatedCustomers,
-      };
-    }
-
+    case 'SERVE_CUSTOMER':
     case 'START_SERVICE': {
+      if (!state.isBusinessHours || state.isPaused) {
+        return state;
+      }
       const maid = state.maids.find(m => m.id === action.maidId);
       const customer = state.customers.find(c => c.id === action.customerId);
       
-      if (!maid || !customer) {
+      if (!maid || !customer || !canAssignService(maid, customer, state.customers)) {
         return state;
       }
 
@@ -1184,10 +1359,22 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
     }
 
     case 'UPDATE_SERVICE_PROGRESS': {
+      if (!state.isBusinessHours || state.isPaused) {
+        return state;
+      }
       const maid = state.maids.find(m => m.id === action.maidId);
       const customer = state.customers.find(c => c.id === action.customerId);
       
-      if (!maid || !customer || customer.serviceProgress === undefined) {
+      if (
+        !maid ||
+        !customer ||
+        customer.status !== 'waiting_order' ||
+        customer.serviceProgress === undefined ||
+        customer.servingMaidId !== maid.id ||
+        maid.status.servingCustomerId !== customer.id ||
+        !maid.status.isWorking ||
+        maid.status.isResting
+      ) {
         return state;
       }
 
@@ -1201,34 +1388,30 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
     }
 
     case 'COMPLETE_SERVICE': {
+      if (!state.isBusinessHours || state.isPaused) {
+        return state;
+      }
       const maid = state.maids.find(m => m.id === action.maidId);
       const customer = state.customers.find(c => c.id === action.customerId);
       
-      if (!maid || !customer) {
+      if (
+        !maid ||
+        !customer ||
+        customer.status !== 'waiting_order' ||
+        !Number.isFinite(customer.serviceProgress) ||
+        (customer.serviceProgress ?? 0) < 100 ||
+        customer.servingMaidId !== maid.id ||
+        maid.status.servingCustomerId !== customer.id ||
+        !maid.status.isWorking ||
+        maid.status.isResting
+      ) {
         return state;
       }
 
-      // 计算等待时间
-      const waitTime = customer.serviceStartTime
-        ? (Date.now() - customer.serviceStartTime) / 60000
-        : 0;
-      const nativeOutcome = state.runtime.nativeStaffingFrame?.serviceOutcomes?.[customer.id];
       const streakBefore = state.runtime.customerStreak ?? 0;
       const comboTierBefore = getServiceComboTier(streakBefore);
-
-      const satisfaction = nativeOutcome
-        ? clamp(nativeOutcome.satisfaction, 0, 100)
-        : calculateSatisfaction(maid, customer, waitTime);
-
-      const rewards = nativeOutcome
-        ? {
-            gold: nativeOutcome.gold,
-            tip: nativeOutcome.tip,
-            reputation: nativeOutcome.reputation,
-            maidExperience: nativeOutcome.maidExperience,
-            comboMultiplier: nativeOutcome.comboMultiplier ?? 1,
-          }
-        : applyServiceComboToRewards(calculateRewards(customer, maid), streakBefore);
+      const settlement = calculateServiceSettlement(maid, customer, 0, state.staffing, streakBefore);
+      const { satisfaction, rewards } = settlement;
       const streakAfter = streakBefore + 1;
       const comboTierAfter = getServiceComboTier(streakAfter);
       const notifications =
@@ -1257,22 +1440,23 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
       nextTasks = applyTaskEvent(nextTasks, { type: 'total_revenue', amount: nextTotalRevenue });
       nextTasks = applyTaskEvent(nextTasks, { type: 'total_customers', amount: nextTotalCustomersServed });
       
-      // 更新女仆状态(释放)
-      const updatedMaid = {
-        ...maid,
-        status: {
-          ...maid.status,
-          isWorking: false,
-          currentTask: null,
-          servingCustomerId: null,
-        },
-      };
+      const experiencedMaid = addExperience(maid, rewards.maidExperience);
+      const updatedMaid = releaseMaid(experiencedMaid);
+      const nextNotifications = [...notifications];
+      if (experiencedMaid.level > maid.level) {
+        nextNotifications.push({
+          id: `maid_level_up_${maid.id}_${customer.id}_${Date.now()}`,
+          type: 'success',
+          message: `${maid.name} 升至 Lv.${experiencedMaid.level}，获得技能点`,
+          timestamp: Date.now(),
+        });
+      }
 
       // 更新顾客状态
-      const updatedCustomer = completeService({
-        ...customer,
-        satisfaction,
-      });
+      const updatedCustomer = {
+        ...completeService(settlement.customer),
+        servingMaidId: undefined,
+      };
 
       return {
         ...state,
@@ -1282,9 +1466,20 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
           ...state.runtime,
           customersServedToday: (state.runtime.customersServedToday ?? 0) + 1,
           customerStreak: streakAfter,
+          customerStatusTicks: {
+            ...state.runtime.customerStatusTicks,
+            [customer.id]: 2,
+          },
         },
         tasks: nextTasks,
-        notifications,
+        notifications: nextNotifications.slice(-50),
+        serviceReport: recordService(
+          normalizeServiceReport(state.serviceReport, state.day),
+          maid,
+          satisfaction,
+          rewards.tip,
+          rewards.maidExperience
+        ),
         finance: {
           ...state.finance,
           gold: state.finance.gold + rewards.gold + rewards.tip,
@@ -1296,6 +1491,7 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
           totalCustomersServed: nextTotalCustomersServed,
           totalRevenue: nextTotalRevenue,
           totalTipsEarned: state.statistics.totalTipsEarned + rewards.tip,
+          perfectServicesCount: state.statistics.perfectServicesCount + (satisfaction >= 90 ? 1 : 0),
         },
       };
     }
@@ -1308,10 +1504,7 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
 
       const maid = state.maids.find((item) => item.id === action.maidId);
       const customer = state.customers.find((item) => item.id === action.customerId);
-      if (!maid || !customer || customer.status !== 'seated') {
-        return state;
-      }
-      if (maid.status.isResting || maid.status.isWorking || maid.status.servingCustomerId !== null || maid.stamina < 10) {
+      if (!maid || !customer || !canAssignService(maid, customer, state.customers)) {
         return state;
       }
 
@@ -2252,9 +2445,31 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
     }
 
     case 'APPLY_NATIVE_STAFFING_PATCH': {
+      if (action.sourceState && action.sourceState !== state) {
+        return state;
+      }
+      const nativeMaidsById = new Map(action.patch.maids.map((maid) => [maid.id, maid] as const));
+      const maids = state.maids.map((maid) => {
+        const nativeMaid = nativeMaidsById.get(maid.id);
+        if (!nativeMaid) {
+          return maid;
+        }
+        return normalizeMaidState({
+          ...maid,
+          ...nativeMaid,
+          experience: maid.experience,
+          level: maid.level,
+          stats: maid.stats,
+          skills: maid.skills,
+          skillPoints: maid.skillPoints,
+          lastTrainingDay: maid.lastTrainingDay,
+        });
+      });
+      const serviceBindings = normalizeServiceBindings(maids, state.customers);
+
       return {
         ...state,
-        maids: action.patch.maids.map((maid) => normalizeMaidState(maid)),
+        ...serviceBindings,
         staffing: normalizeStaffingState(action.patch.staffing),
         activeIncident: action.patch.activeIncident,
         incidentHistory: action.patch.incidentHistory.slice(-20),
@@ -2285,9 +2500,15 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
     // ==================== 存储 ====================
     case 'LOAD_GAME': {
       const shouldRestoreDailySummary = action.state.isBusinessHours === false;
+      const maids = Array.isArray(action.state.maids)
+        ? action.state.maids.map((maid) => normalizeMaidState(maid))
+        : initialGameState.maids;
+      const customers = Array.isArray(action.state.customers) ? action.state.customers : [];
+      const serviceBindings = normalizeServiceBindings(maids, customers);
 
       return {
         ...action.state,
+        ...serviceBindings,
         time: shouldRestoreDailySummary
           ? GAME_CONSTANTS.BUSINESS_END_TIME
           : action.state.time,
@@ -2313,9 +2534,7 @@ export function gameReducer(state: GameState, action: GameAction): GameState {
               nativeStaffingPrimed: false,
               nativeStaffingFrame: null,
             },
-        maids: Array.isArray(action.state.maids)
-          ? action.state.maids.map((maid) => normalizeMaidState(maid))
-          : initialGameState.maids,
+        serviceReport: normalizeServiceReport(action.state.serviceReport, action.state.day),
         staffing: normalizeStaffingState(action.state.staffing ?? initialGameState.staffing),
         activeIncident: action.state.activeIncident ?? null,
         incidentHistory: Array.isArray(action.state.incidentHistory)

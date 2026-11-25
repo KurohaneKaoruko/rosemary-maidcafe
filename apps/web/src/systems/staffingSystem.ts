@@ -227,7 +227,7 @@ export function getServiceProgressMultiplier(
   const shiftBonus = maid.preferredShift === shift ? 0.08 : -0.04;
   const serviceSkillBonus = maid.skills.service * 0.06;
   const emergencySkillBonus =
-    shift === 'peak' || waitingCount >= 3 ? maid.skills.emergency * 0.05 : maid.skills.emergency * 0.02;
+    shift === 'peak' || waitingCount >= 3 ? maid.skills.emergency * 0.09 : maid.skills.emergency * 0.01;
   const fatiguePenalty = maid.fatigue * 0.0035;
   const streakPenalty = maid.consecutiveWorkDays * 0.02;
   const boostMultiplier = staffing.activeBoost?.serviceEfficiencyMultiplier ?? 1;

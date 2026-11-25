@@ -10,11 +10,13 @@ import {
   getInitialState,
   getSaveInfo,
   hasSave,
+  importSave,
   loadGame,
   saveGame,
   validateSaveData,
 } from '@/utils/storage';
 import { GAME_CONSTANTS, initialGameState } from '@/data/initialState';
+import { generateRandomMaid } from '@/systems/maidSystem';
 import { GameState } from '@/types';
 
 describe('Storage System Integration Tests', () => {
@@ -137,6 +139,108 @@ describe('Storage System Integration Tests', () => {
       expect(result.data?.reputation).toBe(53);
       expect(Number.isInteger(result.data?.reputation)).toBe(true);
     });
+
+    it('should preserve service reports and default reports missing from older compact saves', async () => {
+      const modifiedState: GameState = {
+        ...initialGameState,
+        day: 4,
+        maids: [{
+          ...generateRandomMaid(),
+          id: 'maid-training',
+          level: 4,
+          skillPoints: 2,
+          lastTrainingDay: 3,
+          skills: { service: 2, guestCare: 1, emergency: 0 },
+        }],
+        serviceReport: {
+          day: 4,
+          servedCount: 2,
+          lostCount: 1,
+          satisfactionTotal: 170,
+          tipsEarned: 24,
+          experienceEarned: 38,
+          byMaid: {
+            maid_a: {
+              name: '小雪',
+              servedCount: 2,
+              satisfactionTotal: 170,
+              tipsEarned: 24,
+              experienceEarned: 38,
+            },
+          },
+        },
+      };
+
+      await saveGame(modifiedState);
+      const saved = await loadGame();
+      expect(saved.data?.serviceReport).toEqual(modifiedState.serviceReport);
+      expect(saved.data?.maids[0].lastTrainingDay).toBe(3);
+      expect(saved.data?.maids[0].skills).toEqual(modifiedState.maids[0].skills);
+
+      const compactKey = `${GAME_CONSTANTS.SAVE_KEY}-compact-v2`;
+      const compact = JSON.parse(mockStorage[compactKey]) as Record<string, unknown>;
+      delete compact.serviceReport;
+      const compactMaids = compact.maids as Array<Record<string, unknown>>;
+      delete compactMaids[0].lastTrainingDay;
+      mockStorage[compactKey] = JSON.stringify(compact);
+
+      const migrated = await loadGame();
+      expect(migrated.success).toBe(true);
+      expect(migrated.data?.serviceReport).toEqual({
+        day: 4,
+        servedCount: 0,
+        lostCount: 0,
+        satisfactionTotal: 0,
+        tipsEarned: 0,
+        experienceEarned: 0,
+        byMaid: {},
+      });
+      expect(migrated.data?.maids[0].lastTrainingDay).toBe(0);
+    });
+
+    it('should release service occupancy discarded by compact saves without losing growth', async () => {
+      const maid = generateRandomMaid();
+      maid.experience = 80;
+      maid.skillPoints = 2;
+      maid.lastTrainingDay = 1;
+      maid.status = { isWorking: true, isResting: false, currentTask: 'serving', servingCustomerId: 'discarded-customer' };
+      await saveGame({ ...initialGameState, maids: [maid] });
+      const loaded = await loadGame();
+
+      expect(loaded.success).toBe(true);
+      expect(loaded.data?.customers).toHaveLength(0);
+      expect(loaded.data?.maids[0].status).toEqual({
+        isWorking: false, isResting: false, currentTask: null, servingCustomerId: null,
+      });
+      expect(loaded.data?.maids[0].experience).toBe(80);
+      expect(loaded.data?.maids[0].skillPoints).toBe(2);
+      expect(loaded.data?.maids[0].lastTrainingDay).toBe(1);
+    });
+
+    it('should migrate legacy saves missing new fields and sanitize malformed new data', async () => {
+      const legacyState = { ...initialGameState } as Record<string, unknown>;
+      delete legacyState.serviceReport;
+      mockStorage[GAME_CONSTANTS.SAVE_KEY] = JSON.stringify({
+        version: '3.0.0',
+        timestamp: Date.now(),
+        gameState: legacyState,
+        checksum: generateChecksum(legacyState as unknown as GameState),
+      });
+      const legacy = await loadGame();
+      expect(legacy.success).toBe(true);
+      expect(legacy.data?.serviceReport.servedCount).toBe(0);
+
+      await saveGame(initialGameState);
+      const compactKey = `${GAME_CONSTANTS.SAVE_KEY}-compact-v2`;
+      const compact = JSON.parse(mockStorage[compactKey]) as Record<string, unknown>;
+      compact.serviceReport = { day: 1, servedCount: -7, lostCount: 'corrupt', satisfactionTotal: null, byMaid: null };
+      mockStorage[compactKey] = JSON.stringify(compact);
+      const loaded = await loadGame();
+      expect(loaded.success).toBe(true);
+      expect(loaded.data?.serviceReport.servedCount).toBe(0);
+      expect(loaded.data?.serviceReport.lostCount).toBe(0);
+      expect(loaded.data?.serviceReport.byMaid).toEqual({});
+    });
   });
 
   describe('Save Data Validation', () => {
@@ -174,6 +278,14 @@ describe('Storage System Integration Tests', () => {
 
       expect(result.success).toBe(false);
       expect(result.error).toContain('禁用');
+    });
+
+    it('should keep import disabled without replacing saved progress', async () => {
+      await saveGame({ ...initialGameState, day: 9 });
+      const result = await importSave(new File(['{}'], 'save.json', { type: 'application/json' }));
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('禁用');
+      expect((await loadGame()).data?.day).toBe(9);
     });
   });
 

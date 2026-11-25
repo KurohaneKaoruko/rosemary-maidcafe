@@ -43,17 +43,27 @@
 
 ## ✨ 特性
 
-- 🎀 **女仆养成** — 雇佣性格各异的女仆，培养技能、分配岗位
-- ☕ **顾客服务** — 普通顾客 / VIP / 评论家，解锁好评奖励
-- 🎯 **任务系统** — 每日任务与成长任务双线
+- 🎀 **女仆养成** — 雇佣不同性格的女仆，通过服务升级、分配技能点或每日定向研修培养服务、关怀与应急专长
+- ☕ **顾客服务** — 普通顾客 / VIP / 评论家等客群；服务满意度影响小费、声望与女仆经验
+- 📊 **每日接待复盘** — 查看服务量、顾客流失、满意度、小费及各女仆表现
+- 🎯 **成长目标** — 通过持续经营解锁奖励
 - 📋 **菜单经营** — 30+ 饮品甜点、自定义定价
 - 🏠 **设施升级** — 扩张店面、装饰、解锁新区域
-- 🎲 **随机事件** — AI 叙事事件 + 内置事件 fallback
+- 🎲 **经营决策** — 营业中使用有成本与冷却的运营指令，调整客流、服务效率和顾客耐心
+- ⚠️ **随机事件** — 处理营运意外并选择应对策略
 - 🏆 **成就系统** — 20+ 成就、丰厚奖励
 - 🎵 **音频系统** — WebAudio 内置 BGM / 音效
-- 💾 **本地存档** — localStorage（含校验），支持导入导出
-- 🌐 **i18n** — 多语言切换
+- 💾 **本地存档** — Web 使用 localStorage，桌面版使用安全存档文件；当前版本不提供导入导出
+- 🀄 **界面语言** — 当前界面为简体中文
 - 🖥️ **桌面端** — Tauri 2 打包，Rust 后端（含 secure_save 加密、staffing 模拟、staffing_sim 性能密集计算）
+
+### 体验女仆专长培养
+
+1. 在「女仆」中雇佣女仆，选中卡片即可打开详情中的「专长培养」；咖啡厅首页也提供直达入口。
+2. 接待顾客会获得经验，升级奖励 1 个专长点，可自由投入服务、关怀或应急。服务提高日常速度，关怀提高满意度，应急在高峰或拥挤时收益更高。每条路线最高 10 级。
+3. 每人每天可购买一次定向研修，立即提升所选专长 1 级并获得 40 经验。费用为 `120 + 当前专长等级 × 40` 金币，体力消耗 20、疲劳增加 8；需要空闲、体力至少 40、疲劳不高于 70。暂停时可准备研修。
+4. 继续营业，观察首页的小费与接待经验；21:00 日结可查看接待量、流失、平均满意度和各女仆表现，调整第二天的培养路线。
+5. 使用设置里的保存按钮，或等待自动保存。研修日期、专长点和本日复盘会被保存；旧存档缺少这些数据时自动补默认值。现有紧凑存档不保存场内顾客，重载会释放对应的女仆占用。
 
 ## 📋 环境要求
 
@@ -88,6 +98,17 @@ pnpm desktop:build    # 构建安装包（产物在 apps/desktop/src-tauri/targe
 ```
 
 桌面 `tauri build` 会自动跑 `pnpm --filter @rosemary/web build` 并设置 `TAURI_BUILD=true`，Vite 构建产物落在 `apps/web/dist/`，再被 Tauri 包装进桌面应用。
+
+当前桌面构建前命令使用 POSIX 环境变量语法，Windows 默认构建会在 `TAURI_BUILD=true` 处失败。在仓库根目录的 PowerShell 7 中，可使用临时配置构建调试版：
+
+```powershell
+$env:TAURI_BUILD = 'true'
+$rosemaryBuildConfig = Join-Path ([System.IO.Path]::GetTempPath()) 'rosemary-desktop-build.json'
+@{ build = @{ beforeBuildCommand = 'pnpm --filter @rosemary/web build' } } | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $rosemaryBuildConfig -Encoding utf8NoBOM
+pnpm --filter @rosemary/desktop exec tauri build --debug --no-bundle --config $rosemaryBuildConfig
+```
+
+该命令已验证可生成 `apps/desktop/src-tauri/target/debug/rosemary-maidcafe.exe`；安装包生成和桌面窗口交互需另行验证。
 
 ### 跨子包组合命令
 
